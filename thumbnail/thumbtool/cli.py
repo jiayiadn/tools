@@ -1,0 +1,93 @@
+"""CLI entry point: `thumb <src> [-o out.png] [-s 256] ...`"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.parse
+from pathlib import Path
+
+from . import __version__, limits
+from .api import thumbnail
+
+
+def _default_out(src: str, fmt: str) -> str:
+    ext = "jpg" if fmt == "jpg" else fmt
+    if src.lower().startswith(("http://", "https://")):
+        name = os.path.basename(urllib.parse.urlparse(src).path) or "download"
+        stem = Path(name).stem or "download"
+        return str(Path.cwd() / f"{stem}.thumb.{ext}")
+    p = Path(src)
+    return str(p.with_name(f"{p.stem}.thumb.{ext}"))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="thumb",
+        description="Generate a thumbnail for jpg/jpeg/png/tif/svg/dxf/plt/cdr/dst files.",
+    )
+    p.add_argument("src", help="local file path or http(s) URL")
+    p.add_argument("-o", "--out", help="output image path (default: <name>.thumb.<ext> beside source)")
+    p.add_argument("-s", "--size", type=int, default=limits.DEFAULT_SIZE, help="max edge / canvas size in px (default 256)")
+    p.add_argument("--fit", choices=list(limits.VALID_FITS), default="contain")
+    p.add_argument("--format", dest="fmt", choices=["png", "jpg", "jpeg", "webp"], default="png")
+    p.add_argument("--timeout", type=float, default=limits.DEFAULT_TIMEOUT, help="wall-clock budget in seconds")
+    p.add_argument("--max-bytes", type=int, default=limits.MAX_BYTES, help="max input size in bytes")
+    p.add_argument("--json", action="store_true", help="print result metadata as JSON")
+    p.add_argument("--no-isolate", action="store_true", help="decode in-process (debug)")
+    p.add_argument("-V", "--version", action="version", version=f"thumbtool {__version__}")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    fmt = "jpg" if args.fmt == "jpeg" else args.fmt
+
+    try:
+        res = thumbnail(
+            args.src,
+            size=args.size,
+            fit=args.fit,
+            fmt=fmt,
+            max_bytes=args.max_bytes,
+            timeout=args.timeout,
+            isolate=False if args.no_isolate else None,
+        )
+    except (FileNotFoundError, IsADirectoryError) as exc:
+        print(f"thumb: cannot read source: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"thumb: {exc}", file=sys.stderr)
+        return 1
+
+    out = args.out or _default_out(args.src, fmt)
+    try:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "wb") as f:
+            f.write(res.data)
+    except OSError as exc:
+        print(f"thumb: cannot write {out}: {exc}", file=sys.stderr)
+        return 1
+
+    meta = {
+        "status": res.status,
+        "decoder": res.decoder,
+        "mime": res.mime,
+        "width": res.width,
+        "height": res.height,
+        "bytes": len(res.data),
+        "output": out,
+        "error": res.error,
+    }
+    if args.json:
+        print(json.dumps(meta, ensure_ascii=False))
+    else:
+        tail = f" error={res.error}" if res.error else ""
+        print(f"{out}  [{res.status}] decoder={res.decoder} {res.width}x{res.height}{tail}")
+    return 0 if res.status == "ok" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
