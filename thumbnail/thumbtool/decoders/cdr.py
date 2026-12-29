@@ -7,11 +7,11 @@ There is no usable pure-Python CDR parser, so this follows SageThumbs 2K's
                ``metadata/thumbnails/page1.bmp`` (BMP for X4/X5).
 2. CDR <= X3 -> RIFF container with a ``DISP`` chunk holding a CF_DIB bitmap.
 3. Last resort -> scan the raw bytes for an embedded PNG / JPEG and pick the
-   largest valid one.
+   largest valid one (only the top candidates are retained in memory).
 """
-
 from __future__ import annotations
 
+import heapq
 import io
 import struct
 import zipfile
@@ -38,6 +38,8 @@ _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 def _open_bytes(data: bytes) -> Image.Image | None:
     try:
         im = Image.open(io.BytesIO(data))
+        if not limits.pixel_budget_ok(im.width, im.height):
+            return None
         im.load()
         if im.width < 1 or im.height < 1:
             return None
@@ -51,6 +53,7 @@ def _from_zip(path: str) -> Image.Image | None:
         zf = zipfile.ZipFile(path)
     except (zipfile.BadZipFile, OSError):
         return None
+    spent = 0
     with zf:
         names = zf.namelist()
         lower = {n.lower(): n for n in names}
@@ -60,9 +63,12 @@ def _from_zip(path: str) -> Image.Image | None:
                 continue
             try:
                 info = zf.getinfo(name)
-                if info.file_size > limits.MAX_CDR_ENTRY:
+                size = info.file_size
+                if size > limits.MAX_CDR_ENTRY or spent + size > limits.MAX_CDR_TOTAL:
                     continue
-                img = _open_bytes(zf.read(name))
+                data = zf.read(name)
+                spent += len(data)
+                img = _open_bytes(data)
                 if img is not None:
                     return img
             except Exception:
@@ -73,9 +79,13 @@ def _from_zip(path: str) -> Image.Image | None:
                 (".png", ".bmp", ".jpg", ".jpeg")
             ):
                 try:
-                    if zf.getinfo(original).file_size > limits.MAX_CDR_ENTRY:
+                    info = zf.getinfo(original)
+                    size = info.file_size
+                    if size > limits.MAX_CDR_ENTRY or spent + size > limits.MAX_CDR_TOTAL:
                         continue
-                    img = _open_bytes(zf.read(original))
+                    data = zf.read(original)
+                    spent += len(data)
+                    img = _open_bytes(data)
                     if img is not None:
                         return img
                 except Exception:
@@ -95,21 +105,38 @@ def _dib_to_image(dib: bytes) -> Image.Image | None:
         return None
     if bi_size < 40 or bi_width <= 0 or bi_width > 20000 or abs(bi_height) > 20000:
         return None
+    if bit_count not in (1, 4, 8, 16, 24, 32):
+        return None
     try:
         clr_used = struct.unpack_from("<I", dib, 32)[0]
     except struct.error:
         clr_used = 0
+    if clr_used > (1 << 20):
+        return None
     n_colors = (clr_used or (1 << bit_count)) if bit_count <= 8 else clr_used
     off_bits = 14 + bi_size + n_colors * 4
     file_size = 14 + len(dib)
-    header = b"BM" + struct.pack("<IHHI", file_size, 0, 0, off_bits)
+    if off_bits > 0xFFFFFFFF or file_size > 0xFFFFFFFF:
+        return None
+    try:
+        header = b"BM" + struct.pack("<IHHI", file_size, 0, 0, off_bits)
+    except struct.error:
+        return None
     return _open_bytes(header + dib)
 
 
-def _from_riff(path: str) -> Image.Image | None:
+def _read_limited(path: str) -> bytes | None:
+    """Read at most MAX_CDR_SCAN_BYTES so a 200MB input cannot be held twice."""
     try:
-        data = Path(path).read_bytes()
+        with open(path, "rb") as f:
+            return f.read(limits.MAX_CDR_SCAN_BYTES)
     except OSError:
+        return None
+
+
+def _from_riff(path: str) -> Image.Image | None:
+    data = _read_limited(path)
+    if not data:
         return None
     start = 0
     while True:
@@ -133,14 +160,8 @@ def _from_riff(path: str) -> Image.Image | None:
     return None
 
 
-def _scan_embedded(path: str) -> Image.Image | None:
-    try:
-        data = Path(path).read_bytes()
-    except OSError:
-        return None
-    candidates: list[bytes] = []
-
-    # PNG chunks
+def _iter_blobs(data: bytes):
+    """Yield embedded PNG/JPEG candidates without keeping all slices in RAM."""
     pos = 0
     while True:
         pos = data.find(_PNG_SIG, pos)
@@ -148,12 +169,11 @@ def _scan_embedded(path: str) -> Image.Image | None:
             break
         end = data.find(b"IEND\xaeB`\x82", pos)
         if end > 0:
-            candidates.append(data[pos : end + 8])
+            yield data[pos : end + 8]
             pos = end + 8
         else:
             pos += 8
 
-    # JPEG chunks (largest embedded jpeg)
     pos = 0
     while True:
         pos = data.find(b"\xff\xd8\xff", pos)
@@ -161,13 +181,18 @@ def _scan_embedded(path: str) -> Image.Image | None:
             break
         end = data.find(b"\xff\xd9", pos + 3)
         if end > 0:
-            candidates.append(data[pos : end + 2])
+            yield data[pos : end + 2]
             pos = end + 2
         else:
             break
 
-    candidates.sort(key=len, reverse=True)
-    for blob in candidates[:8]:
+
+def _scan_embedded(path: str) -> Image.Image | None:
+    data = _read_limited(path)
+    if not data:
+        return None
+    # Only the 8 largest candidates are materialised at once.
+    for blob in heapq.nlargest(8, _iter_blobs(data), key=len):
         if len(blob) > limits.MAX_CDR_ENTRY:
             continue
         img = _open_bytes(blob)

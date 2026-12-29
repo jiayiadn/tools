@@ -1,5 +1,4 @@
 """Placeholder card for unsupported / broken files (never fail with no image)."""
-
 from __future__ import annotations
 
 import io
@@ -59,7 +58,8 @@ def _label_for(ext: str) -> str:
 
 @lru_cache(maxsize=64)
 def _render_png(ext: str, size: int) -> bytes:
-    s = max(int(size), 32)
+    # Honour the requested size even at the lower bound (no silent 32px floor).
+    s = max(int(size), limits.MIN_SIZE)
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     m = max(2, s // 16)
@@ -84,12 +84,16 @@ def placeholder_image(ext: str, size: int) -> Image.Image:
 
 
 @lru_cache(maxsize=64)
-def _encode_cached(ext: str, size: int, fmt: str) -> postprocess.Encoded:
-    return postprocess.encode(placeholder_image(ext, size), fmt)
+def _encode_cached(ext: str, size: int, fmt: str, quality: int | None, lossless_webp: bool) -> postprocess.Encoded:
+    return postprocess.encode(
+        placeholder_image(ext, size), fmt, quality=quality, lossless_webp=lossless_webp
+    )
 
 
-def placeholder_bytes(ext: str, size: int, fmt: str) -> postprocess.Encoded:
-    return _encode_cached(ext.lower(), int(size), fmt.lower())
+def placeholder_bytes(
+    ext: str, size: int, fmt: str, *, quality: int | None = None, lossless_webp: bool = False
+) -> postprocess.Encoded:
+    return _encode_cached(ext.lower(), int(size), fmt.lower(), quality, lossless_webp)
 
 
 def normalize_size(size: int) -> int:
@@ -97,4 +101,4 @@ def normalize_size(size: int) -> int:
         size = int(size)
     except Exception:
         size = limits.DEFAULT_SIZE
-    return max(16, min(size, limits.MAX_SIZE))
+    return max(limits.MIN_SIZE, min(size, limits.MAX_SIZE))

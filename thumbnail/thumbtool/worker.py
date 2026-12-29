@@ -2,18 +2,15 @@
 
 Each heavy decoder (svg / dxf / plt / cdr / dst) is executed here so a hang, a
 crash or an OOM only loses this one call; the parent enforces a wall-clock
-timeout and kills the child (the same isolation idea as SageThumbs 2K's
-worker subprocesses + job object).
+timeout and kills the child process tree (the same isolation idea as
+SageThumbs 2K's worker subprocesses + job object).
 """
-
 from __future__ import annotations
 
 import argparse
-import os
 import sys
-import time
 
-from . import decoders
+from . import decoders, limits
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -25,16 +22,13 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        # test hook: lets the test-suite exercise the parent's kill-on-timeout path
-        if os.environ.get("THUMBTOOL_TEST_HANG") == args.kind:
-            time.sleep(120)
-
         fn = decoders.resolve(args.kind)
         img = fn(args.src, args.size).convert("RGBA")
         img.save(args.out, format="PNG")
         return 0
     except Exception as exc:  # noqa: BLE001 - worker reports everything to the parent
-        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        # Bound what we write to stderr; the parent also caps how much it reads.
+        print(f"{type(exc).__name__}: {exc}"[: limits.MAX_STDERR_BYTES], file=sys.stderr)
         return 1
 
 

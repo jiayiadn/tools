@@ -83,8 +83,8 @@ def test_directory_raises(tmp_path):
 
 
 def test_timeout_kills_worker(fixtures, monkeypatch):
-    # test hook: the worker sleeps 120s for the chosen kind, parent must kill it
-    monkeypatch.setenv("THUMBTOOL_TEST_HANG", "dst")
+    # test-only hanging worker: parent must kill the whole child process tree
+    monkeypatch.setattr("thumbtool.pipeline._WORKER_MODULE", "tests.hang_worker")
     t0 = time.monotonic()
     res = thumbnail(str(fixtures["sample.dst"]), size=111, timeout=1.5)
     elapsed = time.monotonic() - t0
